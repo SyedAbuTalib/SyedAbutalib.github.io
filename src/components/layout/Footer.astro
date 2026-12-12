@@ -1,7 +1,10 @@
 ---
 import { menuLinks, siteConfig } from "@/site.config";
 
-const year = new Date().getFullYear();
+const year = new Intl.DateTimeFormat(siteConfig.lang, {
+	year: "numeric",
+	...(siteConfig.date.options.timeZone ? { timeZone: siteConfig.date.options.timeZone } : {}),
+}).format(new Date());
 ---
 
 <footer
@@ -12,10 +15,16 @@ const year = new Date().getFullYear();
 			>&nbsp;🪼&nbsp;{siteConfig.title}&nbsp;</span
 		>
 	</div>
-	<nav aria-label="Footer" class="sm:divide-muted flex gap-x-2 sm:gap-x-0 sm:divide-x">
+	<nav
+		aria-label="Footer"
+		class="sm:divide-muted flex flex-wrap justify-center gap-x-1 sm:shrink-0 sm:flex-nowrap sm:gap-x-0 sm:divide-x"
+	>
 		{
 			menuLinks.map((link) => (
-				<a class="hover:text-global-text px-4 py-2 hover:underline sm:py-0" href={link.path}>
+				<a
+					class="hover:text-global-text px-2.5 py-2 hover:underline sm:px-4 sm:py-0"
+					href={link.path}
+				>
 					{link.title}
 				</a>
 			))

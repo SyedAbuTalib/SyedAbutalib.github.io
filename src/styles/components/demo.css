@@ -37,19 +37,34 @@
 	--demo-status-color: var(--color-muted);
 	@apply border-s-2 px-4 py-3;
 	border-color: var(--demo-status-color);
-	background-color: color-mix(in oklab, var(--demo-status-color) 5%, transparent);
+	background-color: transparent;
+	@supports (background-color: color-mix(in oklab, red 5%, transparent)) {
+		background-color: color-mix(in oklab, var(--demo-status-color) 5%, transparent);
+	}
 
 	&[data-state="info"] {
-		--demo-status-color: var(--color-blue-400);
+		--demo-status-color: var(--color-blue-700);
+		:where([data-theme="dark"]) & {
+			--demo-status-color: var(--color-blue-300);
+		}
 	}
 	&[data-state="success"] {
-		--demo-status-color: var(--color-lime-500);
+		--demo-status-color: var(--color-green-800);
+		:where([data-theme="dark"]) & {
+			--demo-status-color: var(--color-lime-400);
+		}
 	}
 	&[data-state="warning"] {
-		--demo-status-color: var(--color-orange-400);
+		--demo-status-color: var(--color-orange-800);
+		:where([data-theme="dark"]) & {
+			--demo-status-color: var(--color-orange-400);
+		}
 	}
 	&[data-state="error"] {
-		--demo-status-color: var(--color-red-500);
+		--demo-status-color: var(--color-red-700);
+		:where([data-theme="dark"]) & {
+			--demo-status-color: var(--color-red-300);
+		}
 	}
 }
 

@@ -15,7 +15,6 @@ export const getStaticPaths = (async ({ paginate }) => {
 
 interface Props {
 	page: Page<CollectionEntry<"note">>;
-	uniqueTags: string[];
 }
 
 const { page } = Astro.props;
@@ -43,12 +42,13 @@ const paginationProps = {
 
 <PageLayout meta={meta}>
 	<section>
-		<h1 class="title mb-12 flex items-center gap-3">
-			Notes <a class="text-accent" href="/notes/rss.xml" target="_blank">
+		<div class="mb-12 flex items-center gap-3">
+			<h1 class="title">Notes</h1>
+			<a class="text-accent" href="/notes/rss.xml" rel="noopener noreferrer" target="_blank">
 				<span class="sr-only">RSS feed</span>
 				<Icon aria-hidden="true" class="h-6 w-6" focusable="false" name="mdi:rss" />
 			</a>
-		</h1>
+		</div>
 		<ul class="mt-6 space-y-8 text-start">
 			{
 				page.data.map((note) => (

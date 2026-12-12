@@ -45,10 +45,9 @@ const sampleHref = (name: string, type: string) =>
 		</dl>
 		<p class="text-muted mt-3">
 			<em>stream</em> is read from the container's init segment (<code>stsd</code>,{" "}
-			<code>esds</code>,<code>dOps</code>, <code>iacb</code>, EBML <code>Tracks</code>…) since no
+			<code>esds</code>, <code>dOps</code>, <code>iacb</code>, EBML <code>Tracks</code>…) since no
 			media-element API exposes decoded channel counts. <em>output</em> is the current audio
-			device's
-			<code>AudioContext.destination.maxChannelCount</code>.
+			device's <code>AudioContext.destination.maxChannelCount</code>.
 		</p>
 	</section>
 
@@ -157,28 +156,38 @@ const sampleHref = (name: string, type: string) =>
 		let buffer = new Uint8Array(256 * 1024);
 		let length = 0;
 		let done = false;
+		let lastInfo: AudioStreamInfo | undefined;
 
-		return (chunk: Uint8Array) => {
-			if (done) return;
-			if (length + chunk.length > buffer.length) {
-				const grown = new Uint8Array(Math.max(buffer.length * 2, length + chunk.length));
-				grown.set(buffer.subarray(0, length));
-				buffer = grown;
-			}
-			buffer.set(chunk, length);
-			length += chunk.length;
+		return {
+			push(chunk: Uint8Array) {
+				if (done) return;
+				if (length + chunk.length > buffer.length) {
+					const grown = new Uint8Array(Math.max(buffer.length * 2, length + chunk.length));
+					grown.set(buffer.subarray(0, length));
+					buffer = grown;
+				}
+				buffer.set(chunk, length);
+				length += chunk.length;
 
-			let info: AudioStreamInfo | undefined;
-			try {
-				info = inspectInitSegment(buffer.subarray(0, length));
-			} catch (error) {
-				console.warn("init segment inspection failed:", error);
-			}
-			if (!info || info.complete || length >= CAP) {
+				let info: AudioStreamInfo | undefined;
+				try {
+					info = inspectInitSegment(buffer.subarray(0, length));
+				} catch (error) {
+					console.warn("init segment inspection failed:", error);
+				}
+				lastInfo = info;
+				if (!info || info.complete || length >= CAP) {
+					done = true;
+					buffer = new Uint8Array(0);
+					renderStreamInfo(info);
+				}
+			},
+			finish() {
+				if (done) return;
 				done = true;
 				buffer = new Uint8Array(0);
-				renderStreamInfo(info);
-			}
+				renderStreamInfo(lastInfo);
+			},
 		};
 	}
 
@@ -198,11 +207,19 @@ const sampleHref = (name: string, type: string) =>
 	}
 
 	function waitForUpdateEnd(sourceBuffer: SourceBuffer) {
-		return new Promise<void>((resolve) =>
-			sourceBuffer.addEventListener("updateend", () => resolve(), {
-				once: true,
-			}),
-		);
+		return new Promise<void>((resolve, reject) => {
+			let errored = false;
+			const onError = () => {
+				errored = true;
+			};
+			const onUpdateEnd = () => {
+				sourceBuffer.removeEventListener("error", onError);
+				if (errored) reject(new Error("SourceBuffer error while updating"));
+				else resolve();
+			};
+			sourceBuffer.addEventListener("error", onError, { once: true });
+			sourceBuffer.addEventListener("updateend", onUpdateEnd, { once: true });
+		});
 	}
 
 	async function pump(
@@ -213,24 +230,41 @@ const sampleHref = (name: string, type: string) =>
 		gc: boolean,
 	) {
 		const reader = stream.getReader();
-		const inspect = createInspector();
-		while (true) {
-			const { done, value } = await reader.read();
-			if (value && value.length > 0) {
-				inspect(value);
-				if (gc && video.currentTime > 1) {
-					const removed = waitForUpdateEnd(sourceBuffer);
-					sourceBuffer.remove(0, video.currentTime - 1);
-					await removed;
-				}
-				const appended = waitForUpdateEnd(sourceBuffer);
-				sourceBuffer.appendBuffer(value);
-				await appended;
+		const inspector = createInspector();
+		let streamDone = false;
+		const assertOpen = () => {
+			if (mediaSource.readyState !== "open") {
+				throw new Error(video.error?.message || "MediaSource closed unexpectedly");
 			}
-			if (done) {
-				mediaSource.endOfStream();
-				setText("mse-state", "Stream complete.");
-				return;
+		};
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (value && value.length > 0) {
+					inspector.push(value);
+					if (gc && video.currentTime > 1) {
+						assertOpen();
+						const removed = waitForUpdateEnd(sourceBuffer);
+						sourceBuffer.remove(0, video.currentTime - 1);
+						await removed;
+					}
+					assertOpen();
+					const appended = waitForUpdateEnd(sourceBuffer);
+					sourceBuffer.appendBuffer(value);
+					await appended;
+				}
+				if (done) {
+					streamDone = true;
+					inspector.finish();
+					assertOpen();
+					mediaSource.endOfStream();
+					setText("mse-state", "Stream complete.");
+					return;
+				}
+			}
+		} finally {
+			if (!streamDone) {
+				await reader.cancel().catch(() => {});
 			}
 		}
 	}
@@ -248,15 +282,18 @@ const sampleHref = (name: string, type: string) =>
 		document.querySelectorAll<HTMLAnchorElement>("[data-mse-src]").forEach((link) => {
 			const isCurrent = link.dataset.mseSrc === src;
 			link.classList.toggle("underline", isCurrent);
-			link.toggleAttribute("aria-current", isCurrent);
+			if (isCurrent) {
+				link.setAttribute("aria-current", "page");
+			} else {
+				link.removeAttribute("aria-current");
+			}
 		});
 
 		if (!src) return;
 		setText("mse-src", src);
-		setText("mse-stream", "inspecting…");
 		showOutputChannels();
 
-		const mime = typeKey ? MSE_TYPES[typeKey] : undefined;
+		const mime = typeKey && Object.hasOwn(MSE_TYPES, typeKey) ? MSE_TYPES[typeKey] : undefined;
 		if (!mime) {
 			setText("mse-state", `Error: unknown or missing ?type= (${typeKey ?? "none"}).`);
 			return;
@@ -267,17 +304,33 @@ const sampleHref = (name: string, type: string) =>
 			setText("mse-state", "Error: MediaSource is not available here.");
 			return;
 		}
+		setText("mse-stream", "inspecting…");
 		if (!MediaSource.isTypeSupported(mime)) {
 			setText("mse-state", "Warning: isTypeSupported() returned false.");
 		}
 
 		const mediaSource = new MediaSource();
+		let endedWithError = false;
+
+		video.addEventListener(
+			"error",
+			() => {
+				if (endedWithError) return;
+				const message = video.error?.message || `Media error code ${video.error?.code ?? "unknown"}`;
+				setText("mse-state", `Error: ${message}`);
+				if (document.getElementById("mse-stream")?.textContent === "inspecting…") {
+					setText("mse-stream", "—");
+				}
+			},
+			{ once: true },
+		);
 
 		mediaSource.addEventListener(
 			"sourceopen",
 			async () => {
+				let sourceBuffer: SourceBuffer | undefined;
 				try {
-					const sourceBuffer = mediaSource.addSourceBuffer(mime);
+					sourceBuffer = mediaSource.addSourceBuffer(mime);
 					setText("mse-state", "Fetching…");
 					const response = await fetch(src);
 					if (!response.ok || !response.body) {
@@ -286,8 +339,20 @@ const sampleHref = (name: string, type: string) =>
 					setText("mse-state", "Streaming…");
 					await pump(response.body, video, mediaSource, sourceBuffer, params.has("gc"));
 				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
+					const videoErr = video.error?.message;
+					const message = videoErr || (error instanceof Error ? error.message : String(error));
 					setText("mse-state", `Error: ${message}`);
+					if (document.getElementById("mse-stream")?.textContent === "inspecting…") {
+						setText("mse-stream", "—");
+					}
+					if (sourceBuffer && mediaSource.readyState === "open" && !sourceBuffer.updating) {
+						endedWithError = true;
+						try {
+							mediaSource.endOfStream("network");
+						} catch {
+							// ignore if already ended/closed
+						}
+					}
 				}
 			},
 			{ once: true },

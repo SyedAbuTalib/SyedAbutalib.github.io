@@ -134,6 +134,7 @@ const meta = {
 		let hFlip = false;
 		let currentRotation = 0;
 		let processedLiveStream: MediaStream | undefined;
+		let pipelineAlive = false;
 
 		function setStatus(message: string, state: "info" | "success" | "warning" = "info") {
 			if (!statusEl) return;
@@ -178,6 +179,7 @@ const meta = {
 			if (!videoElement) return;
 			setError("");
 			setStatus("Requesting camera access…");
+			let liveStream: MediaStream | undefined;
 			try {
 				if (!populateCodecSelector()) {
 					setError("No supported recording formats found. Cannot initialize.");
@@ -187,7 +189,7 @@ const meta = {
 					throw new Error("MediaStreamTrackProcessor/Generator are not available in this browser");
 				}
 
-				const liveStream = await navigator.mediaDevices.getUserMedia({
+				liveStream = await navigator.mediaDevices.getUserMedia({
 					video: VIDEO_CONSTRAINTS,
 					audio: true,
 				});
@@ -210,20 +212,50 @@ const meta = {
 						};
 						if (videoFrame.visibleRect) frameInit.visibleRect = videoFrame.visibleRect;
 						if (hFlip) frameInit.flip = true;
-						controller.enqueue(new VideoFrame(videoFrame, frameInit));
-						videoFrame.close();
+						let outFrame: VideoFrame | undefined;
+						try {
+							outFrame = new VideoFrame(videoFrame, frameInit);
+							controller.enqueue(outFrame);
+							outFrame = undefined;
+						} finally {
+							outFrame?.close();
+							videoFrame.close();
+						}
 					},
 				});
-				processor.readable.pipeThrough(transformer).pipeTo(generator.writable);
+
+				const streamToClean = liveStream;
+				processor.readable
+					.pipeThrough(transformer)
+					.pipeTo(generator.writable)
+					.catch((error: unknown) => {
+						pipelineAlive = false;
+						streamToClean.getTracks().forEach((track) => track.stop());
+						generator.stop();
+						setControls(false);
+						if (stopButton) stopButton.disabled = true;
+						if (mediaRecorder && mediaRecorder.state !== "inactive") {
+							try {
+								mediaRecorder.stop();
+							} catch {
+								// recorder may already be inactive
+							}
+						}
+						console.error("Video transform pipeline stopped:", error);
+						setError(`Video transform pipeline stopped: ${String(error)}`);
+						setStatus("Live preview stopped due to pipeline error.", "warning");
+					});
 
 				const tracks: MediaStreamTrack[] = [generator];
 				if (originalAudioTrack) tracks.push(originalAudioTrack);
 				processedLiveStream = new MediaStream(tracks);
 				videoElement.srcObject = processedLiveStream;
+				pipelineAlive = true;
 
 				setControls(true);
 				setStatus("Live preview active. Ready to record.", "success");
 			} catch (error) {
+				liveStream?.getTracks().forEach((track) => track.stop());
 				console.error("Error initializing camera:", error);
 				setError(`Error initializing camera: ${String(error)}. Please check permissions.`);
 				setStatus("Camera initialization failed.", "warning");
@@ -233,10 +265,11 @@ const meta = {
 
 		function startRecording() {
 			if (!stopButton || !codecSelect) return;
-			if (!processedLiveStream) {
+			if (!processedLiveStream || !pipelineAlive) {
 				setError("Live stream not available. Cannot start recording.");
 				return;
 			}
+			setError("");
 			setStatus("Recording started…", "warning");
 			setControls(false);
 			stopButton.disabled = false;
@@ -248,18 +281,29 @@ const meta = {
 				options.videoBitsPerSecond = H264_VIDEO_BITS_PER_SECOND;
 			}
 
+			let recorder: MediaRecorder;
 			try {
-				mediaRecorder = new MediaRecorder(processedLiveStream, options);
+				recorder = new MediaRecorder(processedLiveStream, options);
 			} catch (error) {
 				console.error("Exception while creating MediaRecorder:", error);
 				setError(`Error creating MediaRecorder (MIME: ${selectedMimeType}): ${String(error)}`);
 				setStatus("Recording failed to start.", "warning");
-				setControls(true);
+				if (pipelineAlive) setControls(true);
 				stopButton.disabled = true;
 				return;
 			}
+			mediaRecorder = recorder;
 
-			mediaRecorder.onstop = () => {
+			const recordedFlip = hFlip;
+			const recordedRotation = currentRotation;
+			let recordingFailed = false;
+			recorder.onstop = () => {
+				if (mediaRecorder !== recorder) return;
+				stopButton.disabled = true;
+				if (recordingFailed || !pipelineAlive) {
+					if (pipelineAlive) setControls(true);
+					return;
+				}
 				setStatus("Processing recorded video…");
 				const blob = new Blob(recordedBlobs, { type: selectedMimeType });
 				const url = URL.createObjectURL(blob);
@@ -267,29 +311,43 @@ const meta = {
 				const link = document.createElement("a");
 				link.hidden = true;
 				link.href = url;
-				link.download = `video_hFlip_${hFlip ? "ON" : "OFF"}_rot_${currentRotation}.${extension}`;
+				link.download = `video_hFlip_${recordedFlip ? "ON" : "OFF"}_rot_${recordedRotation}.${extension}`;
 				document.body.appendChild(link);
 				link.click();
 				setTimeout(() => {
 					link.remove();
 					URL.revokeObjectURL(url);
-				}, 100);
+				}, 10_000);
+				setControls(true);
 				setStatus("Live preview active. Ready to record again.", "success");
 			};
-			mediaRecorder.ondataavailable = (event) => {
-				if (event.data.size > 0) recordedBlobs.push(event.data);
+			recorder.onerror = (event) => {
+				if (mediaRecorder !== recorder) return;
+				recordingFailed = true;
+				console.error("MediaRecorder error:", event);
+				if (pipelineAlive) {
+					setError("Recording failed due to a MediaRecorder error.");
+					setStatus("Recording failed.", "warning");
+				}
+				stopButton.disabled = true;
+			};
+			recorder.ondataavailable = (event) => {
+				if (mediaRecorder === recorder && event.data.size > 0) recordedBlobs.push(event.data);
 			};
 
-			mediaRecorder.start();
-			console.log("MediaRecorder started with options:", options, mediaRecorder);
+			recorder.start();
+			console.log("MediaRecorder started with options:", options, recorder);
 		}
 
 		function stopRecording() {
 			if (!stopButton) return;
-			if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
-			setStatus("Recording stopped. Download will start shortly.");
-			setControls(true);
 			stopButton.disabled = true;
+			if (mediaRecorder && mediaRecorder.state !== "inactive") {
+				setStatus("Stopping recording… Download will start shortly.");
+				mediaRecorder.stop();
+			} else {
+				setControls(true);
+			}
 		}
 
 		startButton.addEventListener("click", startRecording);

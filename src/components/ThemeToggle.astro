@@ -53,36 +53,61 @@
 </theme-toggle>
 
 <script>
-	// Note that if you fire the theme-change event outside of this component, it will not be reflected in the button's aria-checked attribute. You will need to add an event listener if you want that.
 	import { rootInDarkMode } from "@/utils/domElement";
 
 	class ThemeToggle extends HTMLElement {
-		constructor() {
-			super();
+		#observer: MutationObserver | undefined;
+		#abortController: AbortController | undefined;
+
+		connectedCallback() {
 			const button = this.querySelector<HTMLButtonElement>("button");
 
 			if (button) {
+				this.#abortController?.abort();
+				this.#abortController = new AbortController();
+
+				const syncAria = () => {
+					button.setAttribute("aria-checked", String(rootInDarkMode()));
+				};
+
 				// set aria role value
 				button.setAttribute("role", "switch");
-				button.setAttribute("aria-checked", String(rootInDarkMode()));
+				syncAria();
+
+				// keep aria-checked in sync with clicks, bfcache, prerender activation, storage, and OS changes
+				this.#observer?.disconnect();
+				this.#observer = new MutationObserver(syncAria);
+				this.#observer.observe(document.documentElement, {
+					attributes: true,
+					attributeFilter: ["data-theme"],
+				});
 
 				// button event
-				button.addEventListener("click", () => {
-					// invert theme
-					let themeChangeEvent = new CustomEvent("theme-change", {
-						detail: {
-							theme: rootInDarkMode() ? "light" : "dark",
-						},
-					});
-					// dispatch event -> ThemeProvider.astro
-					document.dispatchEvent(themeChangeEvent);
-
-					// set the aria-checked attribute
-					button.setAttribute("aria-checked", String(rootInDarkMode()));
-				});
+				button.addEventListener(
+					"click",
+					() => {
+						// invert theme
+						const themeChangeEvent = new CustomEvent("theme-change", {
+							detail: {
+								theme: rootInDarkMode() ? "light" : "dark",
+							},
+						});
+						// dispatch event -> ThemeProvider.astro
+						document.dispatchEvent(themeChangeEvent);
+						syncAria();
+					},
+					{ signal: this.#abortController.signal },
+				);
 			} else {
 				console.warn("Theme Toggle: No button found");
 			}
+		}
+
+		disconnectedCallback() {
+			this.#observer?.disconnect();
+			this.#observer = undefined;
+			this.#abortController?.abort();
+			this.#abortController = undefined;
 		}
 	}
 

@@ -175,7 +175,11 @@ const meta = {
 		startButton.addEventListener("click", async () => {
 			setStatus("Requesting audio stream…");
 			resultsEl.hidden = true;
+			startButton.disabled = true;
 			recordButton.disabled = true;
+
+			audioStream?.getTracks().forEach((t) => t.stop());
+			audioStream = undefined;
 
 			try {
 				audioStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
@@ -194,6 +198,8 @@ const meta = {
 				console.error("getUserMedia error:", error);
 				const name = error instanceof Error ? error.name : String(error);
 				setStatus(`Error: ${name}. Could not get audio stream.`, "error");
+			} finally {
+				startButton.disabled = false;
 			}
 		});
 
@@ -208,20 +214,34 @@ const meta = {
 			setStatus("Recording for 5 seconds…");
 			audioBuffers = [];
 
-			const context = new AudioContext();
-			audioContext = context;
-			const source = context.createMediaStreamSource(audioStream);
+			try {
+				const context = new AudioContext();
+				audioContext = context;
+				const source = context.createMediaStreamSource(audioStream);
 
-			const processor = context.createScriptProcessor(4096, 1, 1);
-			scriptNode = processor;
-			processor.onaudioprocess = (event) => {
-				audioBuffers.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-			};
+				const processor = context.createScriptProcessor(4096, 1, 1);
+				scriptNode = processor;
+				processor.onaudioprocess = (event) => {
+					audioBuffers.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+				};
 
-			source.connect(processor);
-			processor.connect(context.destination);
+				source.connect(processor);
+				processor.connect(context.destination);
 
-			setTimeout(stopRecordingAndGenerateWav, 5000);
+				setTimeout(stopRecordingAndGenerateWav, 5000);
+			} catch (error) {
+				console.error("Audio recording setup error:", error);
+				scriptNode?.disconnect();
+				scriptNode = undefined;
+				if (audioContext && audioContext.state !== "closed") {
+					audioContext.close().catch(() => {});
+				}
+				audioContext = undefined;
+				const message = error instanceof Error ? error.message : String(error);
+				setStatus(`Error starting recording: ${message}`, "error");
+				startButton.disabled = false;
+				recordButton.disabled = false;
+			}
 		});
 
 		function stopRecordingAndGenerateWav() {

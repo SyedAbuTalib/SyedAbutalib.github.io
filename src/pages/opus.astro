@@ -144,6 +144,8 @@ const meta = {
 		let audioDecoder: AudioDecoder | undefined;
 		let decodedFrames: DecodedFrame[] = [];
 		let decodedUrl: string | undefined;
+		let sessionId = 0;
+		let isStopping = false;
 
 		function updateStatus(message: string, isError = false) {
 			if (!statusEl) return;
@@ -154,43 +156,46 @@ const meta = {
 		// --- WebCodecs ---
 
 		function handleDecodedFrame(frame: AudioData) {
-			const buffer = new ArrayBuffer(frame.allocationSize({ planeIndex: 0 }));
-			frame.copyTo(buffer, { planeIndex: 0 });
-			decodedFrames.push({
-				buffer,
-				sampleRate: frame.sampleRate,
-				numberOfFrames: frame.numberOfFrames,
-				numberOfChannels: frame.numberOfChannels,
-			});
-			frame.close();
-		}
-
-		function handleEncodedChunk(chunk: EncodedAudioChunk) {
-			if (audioDecoder?.state !== "configured") return;
 			try {
-				audioDecoder.decode(chunk);
-			} catch (error) {
-				console.error("Decoding error:", error);
+				const buffer = new ArrayBuffer(frame.allocationSize({ planeIndex: 0 }));
+				frame.copyTo(buffer, { planeIndex: 0 });
+				decodedFrames.push({
+					buffer,
+					sampleRate: frame.sampleRate,
+					numberOfFrames: frame.numberOfFrames,
+					numberOfChannels: frame.numberOfChannels,
+				});
+			} finally {
+				frame.close();
 			}
 		}
 
 		function initCodecs(sampleRate: number, numberOfChannels: number, frameDuration: number) {
-			audioEncoder = new AudioEncoder({
-				output: handleEncodedChunk,
+			const decoder = new AudioDecoder({
+				output: handleDecodedFrame,
+				error: (error) => updateStatus(`Decoder error: ${error.message}`, true),
+			});
+			audioDecoder = decoder;
+			decoder.configure({ codec: "opus", sampleRate, numberOfChannels });
+
+			const encoder = new AudioEncoder({
+				output: (chunk) => {
+					if (decoder.state !== "configured") return;
+					try {
+						decoder.decode(chunk);
+					} catch (error) {
+						console.error("Decoding error:", error);
+					}
+				},
 				error: (error) => updateStatus(`Encoder error: ${error.message}`, true),
 			});
-			audioEncoder.configure({
+			audioEncoder = encoder;
+			encoder.configure({
 				codec: "opus",
 				sampleRate,
 				numberOfChannels,
 				opus: { frameDuration },
 			});
-
-			audioDecoder = new AudioDecoder({
-				output: handleDecodedFrame,
-				error: (error) => updateStatus(`Decoder error: ${error.message}`, true),
-			});
-			audioDecoder.configure({ codec: "opus", sampleRate, numberOfChannels });
 		}
 
 		function handleAudioProcess(event: AudioProcessingEvent) {
@@ -215,6 +220,7 @@ const meta = {
 				audioEncoder.encode(audioData);
 			} catch (error) {
 				console.error("Encoding error:", error);
+			} finally {
 				audioData.close();
 			}
 		}
@@ -257,66 +263,117 @@ const meta = {
 			decodedFrames = [];
 		}
 
-		function stopTest() {
-			if (!startButton || !stopButton || !originalPlayer) return;
-			startButton.disabled = false;
+		async function stopTest(playDecoded = true) {
+			if (!startButton || !stopButton || !originalPlayer || isStopping) return;
+			isStopping = true;
+			sessionId++;
+			startButton.disabled = true;
 			stopButton.disabled = true;
-			updateStatus("Test stopping…");
+			if (playDecoded) updateStatus("Test stopping…");
 
-			mediaStream?.getTracks().forEach((track) => track.stop());
+			const stream = mediaStream;
 			mediaStream = undefined;
-			originalPlayer.srcObject = null;
-
-			if (scriptNode) {
-				scriptNode.disconnect();
-				scriptNode.onaudioprocess = null;
-				scriptNode = undefined;
-			}
-			mediaStreamSource?.disconnect();
+			const node = scriptNode;
+			scriptNode = undefined;
+			const source = mediaStreamSource;
 			mediaStreamSource = undefined;
-
-			if (audioEncoder && audioEncoder.state !== "closed") audioEncoder.close();
+			const encoder = audioEncoder;
 			audioEncoder = undefined;
-			if (audioDecoder && audioDecoder.state !== "closed") audioDecoder.close();
+			const decoder = audioDecoder;
 			audioDecoder = undefined;
-			if (audioContext && audioContext.state !== "closed") audioContext.close();
+			const context = audioContext;
 			audioContext = undefined;
 
-			updateStatus("Processing decoded audio…");
-			buildAndPlayDecodedWav();
+			try {
+				stream?.getTracks().forEach((track) => track.stop());
+				originalPlayer.srcObject = null;
+
+				if (node) {
+					node.disconnect();
+					node.onaudioprocess = null;
+				}
+				source?.disconnect();
+
+				const flushAndClose = async (
+					codec: AudioEncoder | AudioDecoder | undefined,
+					label: string,
+				) => {
+					if (!codec || codec.state === "closed") return;
+					if (playDecoded && codec.state === "configured") {
+						try {
+							await codec.flush();
+						} catch (error) {
+							console.error(`${label} flush error:`, error);
+						}
+					}
+					if ((codec.state as CodecState) !== "closed") codec.close();
+				};
+
+				await flushAndClose(encoder, "Encoder");
+				await flushAndClose(decoder, "Decoder");
+
+				if (context && context.state !== "closed") {
+					await context.close().catch(() => {});
+				}
+
+				if (playDecoded) {
+					updateStatus("Processing decoded audio…");
+					buildAndPlayDecodedWav();
+				} else {
+					decodedFrames = [];
+				}
+			} finally {
+				isStopping = false;
+				startButton.disabled = false;
+				stopButton.disabled = true;
+			}
 		}
 
 		async function startTest() {
-			if (!startButton || !stopButton || !durationInput || !originalPlayer || !decodedPlayer)
+			if (
+				!startButton ||
+				!stopButton ||
+				!durationInput ||
+				!originalPlayer ||
+				!decodedPlayer ||
+				isStopping
+			) {
 				return;
+			}
 			if (!("AudioEncoder" in window) || !("AudioDecoder" in window)) {
 				updateStatus("Error: WebCodecs API not supported in this browser.", true);
 				return;
 			}
 
+			const currentSession = ++sessionId;
 			startButton.disabled = true;
-			stopButton.disabled = false;
+			stopButton.disabled = true;
 			decodedPlayer.removeAttribute("src");
 			decodedFrames = [];
 			updateStatus("Requesting microphone permission…");
 
 			try {
-				mediaStream = await navigator.mediaDevices.getUserMedia({
+				const frameDuration = Number.parseInt(durationInput.value, 10);
+				if (Number.isNaN(frameDuration) || frameDuration <= 0) {
+					updateStatus("Invalid frame duration.", true);
+					await stopTest(false);
+					return;
+				}
+
+				const stream = await navigator.mediaDevices.getUserMedia({
 					audio: { sampleRate: 48000, channelCount: 1 },
 				});
+				if (currentSession !== sessionId) {
+					stream.getTracks().forEach((track) => track.stop());
+					return;
+				}
+				mediaStream = stream;
 
 				originalPlayer.srcObject = mediaStream;
 				originalPlayer.muted = true;
 				originalPlayer.play();
 
 				updateStatus("Microphone connected. Initializing codecs…");
-
-				const frameDuration = Number.parseInt(durationInput.value, 10);
-				if (Number.isNaN(frameDuration) || frameDuration <= 0) {
-					updateStatus("Invalid frame duration.", true);
-					stopTest();
-					return;
-				}
 
 				const context = new AudioContext();
 				audioContext = context;
@@ -330,17 +387,20 @@ const meta = {
 				mediaStreamSource.connect(scriptNode);
 				scriptNode.connect(context.destination);
 
+				stopButton.disabled = false;
 				updateStatus(`Test started. Encoding with Opus frame duration: ${frameDuration} μs`);
 			} catch (error) {
 				console.error("Error starting test:", error);
 				const message = error instanceof Error ? error.message : String(error);
 				updateStatus(`Error: ${message}`, true);
-				stopTest();
+				await stopTest(false);
 			}
 		}
 
 		startButton.addEventListener("click", startTest);
-		stopButton.addEventListener("click", stopTest);
+		stopButton.addEventListener("click", () => {
+			void stopTest(true);
+		});
 	}
 
 	init();

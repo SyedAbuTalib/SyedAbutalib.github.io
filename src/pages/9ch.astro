@@ -82,6 +82,8 @@ const meta = {
 </PageLayout>
 
 <script>
+	import { whenPageShown } from "@/utils/prerender";
+
 	type Tone = "ok" | "err";
 	type LogLine = { text: string; tone?: Tone };
 
@@ -144,8 +146,8 @@ const meta = {
 		for (const [index, { text, tone }] of lines.entries()) {
 			if (append || index > 0) term.append("\n");
 			const span = document.createElement("span");
-			if (tone === "ok") span.className = "text-lime-500 font-semibold";
-			if (tone === "err") span.className = "text-red-500 font-semibold";
+			if (tone === "ok") span.className = "text-green-800 dark:text-lime-400 font-semibold";
+			if (tone === "err") span.className = "text-red-700 dark:text-red-300 font-semibold";
 			span.textContent = text;
 			term.append(span);
 		}
@@ -242,12 +244,21 @@ const meta = {
 			const stereo = ctx.createBuffer(2, decoded.length, decoded.sampleRate);
 			const left = stereo.getChannelData(0);
 			const right = stereo.getChannelData(1);
-			const scale = decoded.numberOfChannels / 2;
-			for (let c = 0; c < decoded.numberOfChannels; c++) {
-				const channelData = decoded.getChannelData(c);
-				const dest = c % 2 === 0 ? left : right;
-				for (let i = 0; i < decoded.length; i++) {
-					dest[i] = (dest[i] ?? 0) + (channelData[i] ?? 0) / scale;
+			if (decoded.numberOfChannels === 1) {
+				const mono = decoded.getChannelData(0);
+				left.set(mono);
+				right.set(mono);
+			} else {
+				const leftCount = Math.ceil(decoded.numberOfChannels / 2);
+				const rightCount = Math.floor(decoded.numberOfChannels / 2);
+				for (let c = 0; c < decoded.numberOfChannels; c++) {
+					const channelData = decoded.getChannelData(c);
+					const isLeft = c % 2 === 0;
+					const dest = isLeft ? left : right;
+					const scale = isLeft ? leftCount : rightCount;
+					for (let i = 0; i < decoded.length; i++) {
+						dest[i] = (dest[i] ?? 0) + (channelData[i] ?? 0) / scale;
+					}
 				}
 			}
 
@@ -343,5 +354,6 @@ const meta = {
 		});
 	}
 
-	init();
+	// Don't generate ~5.8 MB of WAV buffers during a speculative hover prerender.
+	whenPageShown(init);
 </script>

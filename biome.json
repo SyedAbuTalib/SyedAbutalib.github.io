@@ -9,6 +9,7 @@
 			"!**/.vercel",
 			"!**/.netlify",
 			"!**/.vscode",
+			"!**/.claude",
 			"!**/.astro",
 			"!public"
 		]

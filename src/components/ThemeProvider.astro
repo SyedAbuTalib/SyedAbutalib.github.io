@@ -2,12 +2,20 @@
 <script is:inline>
 	const lightModePref = window.matchMedia("(prefers-color-scheme: light)");
 
-	function getUserPref() {
-		const storedTheme = typeof localStorage !== "undefined" && localStorage.getItem("theme");
-		return storedTheme || (lightModePref.matches ? "light" : "dark");
+	function getStoredTheme() {
+		try {
+			const stored = typeof localStorage !== "undefined" ? localStorage.getItem("theme") : null;
+			return stored === "light" || stored === "dark" ? stored : null;
+		} catch {
+			return null;
+		}
 	}
 
-	function setTheme(newTheme) {
+	function getUserPref() {
+		return getStoredTheme() || (lightModePref.matches ? "light" : "dark");
+	}
+
+	function setTheme(newTheme, persist = false) {
 		if (newTheme !== "light" && newTheme !== "dark") {
 			return console.warn(
 				`Invalid theme value '${newTheme}' received. Expected 'light' or 'dark'.`,
@@ -16,33 +24,49 @@
 
 		const root = document.documentElement;
 
-		// root already set to newTheme, exit early
-		if (newTheme === root.getAttribute("data-theme")) {
-			return;
+		// avoid redundant attribute writes when already matching
+		if (newTheme !== root.getAttribute("data-theme")) {
+			root.setAttribute("data-theme", newTheme);
 		}
 
-		root.setAttribute("data-theme", newTheme);
-
-		if (typeof localStorage !== "undefined") {
-			localStorage.setItem("theme", newTheme);
+		if (persist) {
+			try {
+				if (typeof localStorage !== "undefined") {
+					localStorage.setItem("theme", newTheme);
+				}
+			} catch {
+				// storage unavailable or quota exceeded; theme still applies for this session
+			}
 		}
 	}
 
-	// initial setup
+	// initial setup (don't lock OS preference into localStorage)
 	setTheme(getUserPref());
 
-	// listen for pageshow event, browser restored page from bfcache
+	// resync when restored from bfcache, activated from a speculative prerender, or changed in another tab
 	window.addEventListener("pageshow", (e) => {
 		if (e.persisted) {
+			setTheme(getUserPref());
+		}
+	});
+	document.addEventListener("prerenderingchange", () => {
+		setTheme(getUserPref());
+	});
+	window.addEventListener("storage", (e) => {
+		if (e.key === "theme" || e.key === null) {
 			setTheme(getUserPref());
 		}
 	});
 
 	// listen for theme-change custom event, fired in src/components/ThemeToggle.astro
 	document.addEventListener("theme-change", (e) => {
-		setTheme(e.detail.theme);
+		setTheme(e.detail?.theme, true);
 	});
 
-	// listen for prefers-color-scheme change.
-	lightModePref.addEventListener("change", (e) => setTheme(e.matches ? "light" : "dark"));
+	// follow OS preference changes unless the user explicitly chose a theme
+	lightModePref.addEventListener("change", (e) => {
+		if (!getStoredTheme()) {
+			setTheme(e.matches ? "light" : "dark");
+		}
+	});
 </script>
